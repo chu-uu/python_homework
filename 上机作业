@@ -1,0 +1,339 @@
+"""
+飞机大战游戏主模块。在 Pygame 环境下管理游戏初始化、事件处理、
+精灵更新、碰撞检测、界面渲染与得分/生命/补给的生命周期。该模块依赖以下外部组件：
+    - game_items: 提供 HeroPlane、BigEnemy、MidEnemy、SmallEnemy、Bullet1、Bullet2、
+                BulletSupply、BombSupply等游戏对象类
+    - game_hud: 提供 HUDPanel，用于显示分数、生命数、炸弹数等
+    - game_music: 提供 GameMusic，用于背景音乐与音效控制
+    - config: 提供 SCREEN_WIDTH、SCREEN_HEIGHT、USEREVENT 等常量
+"""
+import sys, os
+from random import choice, randint
+import pygame
+from pygame.locals import *  # type: ignore
+
+from game_items import *
+from game_hud import HUDPanel
+from game_music import GameMusic
+from config import *
+
+
+class Game:
+    """游戏类"""
+    def __init__(self, audio_enabled=True):
+        if not audio_enabled:
+            os.environ['SDL_AUDIODRIVER'] = 'dummy'  # 禁用音频
+        pygame.init()
+        
+        self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        self.bg_size = self.screen.get_size()
+        pygame.display.set_caption("飞机大战")
+                # 生成我方飞机
+        self.hero_plane = HeroPlane(self.screen)
+        # 创建敌方飞机编组
+        self.enemy_group = pygame.sprite.Group()
+        # 生成敌方小型飞机
+        self._create_enemies('small', 18)
+        # 生成敌方中型飞机
+        self._create_enemies('mid', 6)
+        # 生成敌方大型飞机
+        self._create_enemies('big', 2) 
+        # 创建补给
+        self.bullet_supply = BulletSupply(self.bg_size)
+        self.bomb_supply = BombSupply(self.bg_size)
+        # 创建子弹编组
+        self.hero_bullet_group = pygame.sprite.Group()
+        self.map = Map(self.screen)
+        self.game_music = GameMusic()  # 包括背景音乐和音效的播放控制
+        self.hud = HUDPanel(self.screen)  # 显示HUD
+        self.clock = pygame.time.Clock()
+        
+    def main(self):
+        """主函数"""
+        self._start_game()  # 开始游戏
+        while True:
+            # 处理事件
+            self._handle_events()
+            # self.is_game_over = self.hud.life_num == 0
+            if not self.is_game_over and not self.is_paused:  # 游戏进行中
+                self._update_sprites()  # 更新游戏精灵/角色位置
+                self._hero_plane_fire()
+                # 检测碰撞
+                self._check_collide() 
+            # 游戏结束
+            elif self.is_game_over:
+                # 背景音乐停止
+                self.game_music.stop_music()
+                # 停止发放补给定时器
+                pygame.time.set_timer(DROP_SUPPLY_EVENT, 0)
+                if not self.recorded:
+                    self.recorded = True
+                    # 读取最高分
+                    self.record_score = self.hud.load_best_score()
+                    # 保存最高分
+                    if self.hud.score > self.record_score:
+                        self.hud.save_best_score()
+                     
+            # 每一帧frame_counter值减一
+            self.frame_counter -= 1
+            if not self.frame_counter:  # 等于0时，重置frame_counter值
+                self.frame_counter = 100
+
+            # 渲染并刷新游戏界面
+            self._render()  
+            self.clock.tick(FPS)  # 设置游戏帧率固定
+            # 停止处理输入法事件
+            pygame.key.stop_text_input()
+            
+    def _create_enemies(self, enemy_style, num):
+        """ 添加敌机 """
+        for i in range(num):
+            if enemy_style == BigEnemy.style:
+                e = BigEnemy(self.screen, randint(1, 2))
+            elif enemy_style == MidEnemy.style:
+                e = MidEnemy(self.screen, randint(1, 3))
+            elif enemy_style == SmallEnemy.style:
+                e = SmallEnemy(self.screen, randint(1, 4))
+            self.enemy_group.add(e)  # type: ignore
+
+    def _start_game(self):
+        """进入主循环前设置一些状态变量，方便复用"""
+        self.is_paused = False
+        self.is_game_over = False
+        # 帧计数器，初始为100，每次减1，当减到0时，重新设置100
+        self.frame_counter = 100
+        # 双子弹
+        self.is_enhanced_bullet = False       
+        # 用于阻止重复打开记录文件
+        self.recorded = False
+        # 设置补给包(炸弹或双子弹)定时器
+        pygame.time.set_timer(DROP_SUPPLY_EVENT, DROP_SUPPLY_INTERVAL)
+        # 无敌状态
+        pygame.time.set_timer(UNBEATABLE_TIME_OVER, UNBEATABLE_DURATION, loops=1)
+        # 播放背景音乐
+        self.game_music.play_music()
+        
+
+    def _reset_game(self):
+        """重置游戏"""
+        self.hud.reset_panel()
+        for enemy in self.enemy_group:
+            enemy.reset()
+        self.hero_plane.reset()
+        self.hero_bullet_group.empty()
+        self.bomb_supply.reset()
+        self.bullet_supply.reset()
+        self._start_game()  # 重置一些状态变量和定时器
+
+    def _handle_events(self):
+        """处理事件"""
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                pygame.quit()
+                sys.exit()
+            elif event.type == pygame.KEYDOWN:
+                if event.key == K_SPACE:
+                    self._hero_plane_fire_bomb()  # 使用炸弹 
+            
+            elif event.type == MOUSEBUTTONDOWN:
+                if not self.is_game_over:
+                    self._check_pause_button(event)  # 暂停按钮点击
+                else:
+                    self._check_replay_button(event)  # 重新开始
+                    self._check_quit_button(event)  # 退出
+            elif event.type == DROP_SUPPLY_EVENT:  # 补给包发放事件
+                # 随机投放补给（清屏炸弹或双子单）
+                if choice([True, False]):
+                    self.bomb_supply.active = True
+                else:
+                    self.bullet_supply.active = True
+                self.game_music.supply_sound.play()
+
+            elif event.type == ENHANCED_BULLET_TIME_OVER:  # enhanced_bullet到时
+                self.is_enhanced_bullet = False
+                # print("双子弹结束")
+            elif event.type == UNBEATABLE_TIME_OVER:  # 无敌状态到时
+                self.hero_plane.unbeatable = False
+                # print("无敌状态结束")
+            self._check_hero_key_presses()
+
+    def _check_pause_button(self, event):
+        """ 处理暂停按钮点击 """
+        if event.button == 1 and self.hud.pause_btn.rect.collidepoint(event.pos):
+            self.is_paused = not self.is_paused
+            self.hud.pause_btn.switch_status()
+            if self.is_paused:
+                pygame.time.set_timer(DROP_SUPPLY_EVENT, 0)
+                self.game_music.pause_music()
+            else:
+                pygame.time.set_timer(DROP_SUPPLY_EVENT, DROP_SUPPLY_INTERVAL)
+                self.game_music.unpause_music()
+
+    def _check_replay_button(self, event):
+        """ 处理重新开始按钮点击 """
+        if self.hud.again_button.rect.collidepoint(event.pos):
+            self._reset_game()   # 重置游戏数据，重新开始
+
+    def _check_quit_button(self, event):
+        """ 处理退出按钮点击 """
+        if self.hud.quit_button.rect.collidepoint(event.pos):
+            # 退出游戏
+            pygame.quit()
+            sys.exit()
+
+    def _check_hero_key_presses(self):
+        """ 英雄飞机的移动控制按键检测 """
+        keys_pressed = pygame.key.get_pressed()
+        self.hero_plane.move_up = keys_pressed[K_w] or keys_pressed[K_UP]
+        self.hero_plane.move_down = keys_pressed[K_s] or keys_pressed[K_DOWN]
+        self.hero_plane.move_left = keys_pressed[K_a] or keys_pressed[K_LEFT]
+        self.hero_plane.move_right = keys_pressed[K_d] or keys_pressed[K_RIGHT]
+
+    def _update_sprites(self):
+        """ 更新游戏精灵/角色位置 """
+        self.map.update()  # 更新地图/背景位置
+        for enemy in self.enemy_group:  # 更新敌机位置
+            if enemy.active:
+                enemy.update()
+                # 敌方大飞机即将出现在画面中，播放音效
+                if enemy.style == BigEnemy.style and enemy.rect.bottom >= -50:
+                    self.game_music.enemy3_enter_sound.play()
+        # 更新英雄飞机位置
+        self.hero_plane.update()
+        # 更新补给位置
+        if self.bomb_supply.active:
+            self.bomb_supply.move()   # 更新炸弹补给位置
+        if self.bullet_supply.active:
+            self.bullet_supply.move()  # 更新子弹补给位置
+        # 更新子弹位置
+        self.hero_bullet_group.update(self.hero_bullet_group)
+
+    def _check_collide(self):
+        """ 处理游戏中的碰撞事件 """
+        self._handle_bullet_enemy_collision()  # 处理子弹和敌机的碰撞
+        self._handle_hero_collision()  # 处理英雄飞机和敌机的碰撞
+        self._handle_bomb_supply_acquisition()  # 处理补给包和英雄飞机的碰撞
+        self._handle_bullet_supply_acquisition()  # 处理补给包和英雄飞机的碰撞
+    
+    def _handle_bomb_supply_acquisition(self):
+        """处理英雄飞机获取炸弹补给"""
+        if self.bomb_supply.active:
+            if pygame.sprite.collide_mask(self.bomb_supply, self.hero_plane):  # 基于精灵的mask，即透明部分不会被计入碰撞范围
+                self.game_music.get_bomb_sound.play()
+                if self.hud.bomb_num < MAX_BOMB_NUM:  # 小于炸弹最大数量
+                    self.hud.bomb_num += 1
+                self.bomb_supply.reset()
+    
+    def _handle_bullet_supply_acquisition(self):
+        """处理英雄飞机获取加强子弹补给"""
+        if self.bullet_supply.active: 
+            if pygame.sprite.collide_mask(self.bullet_supply, self.hero_plane):
+                self.game_music.get_bullet_sound.play()
+                self.is_enhanced_bullet = True
+                # 设置双子弹有效时间
+                pygame.time.set_timer(ENHANCED_BULLET_TIME_OVER, ENHANCED_BULLET_DURATION, loops=1)  # 只生效一次
+                self.bullet_supply.reset()
+    
+    def _handle_hero_collision(self):
+        """处理英雄飞机和敌机的碰撞"""
+        collided_enemies = pygame.sprite.spritecollide(self.hero_plane, self.enemy_group, False,  # type: ignore
+                                                   pygame.sprite.collide_mask)
+        if collided_enemies and not self.hero_plane.unbeatable:
+            self.hero_plane.active = False
+            self.game_music.me_down_sound.play()
+            for e in collided_enemies:  # 与英雄飞机发生碰撞的敌机也失活
+                e.active = False
+                
+        if self.hero_plane.destroyed:  # 英雄飞机爆炸图片播放完后
+            self.hud.life_num -= 1  # 生命数减1
+            if self.hud.life_num > 0:
+                self.hero_plane.reset()  # 重置英雄飞机
+                pygame.time.set_timer(UNBEATABLE_TIME_OVER, UNBEATABLE_DURATION, loops=1)  # 设置无敌时间
+            else:
+                self.is_game_over = True  # 游戏结束
+            
+    def _handle_bullet_enemy_collision(self):
+        """处理子弹和敌机的碰撞"""
+        collisions = pygame.sprite.groupcollide(self.hero_bullet_group, self.enemy_group, 
+                                                True, False, pygame.sprite.collide_mask)
+        if collisions:
+            for enemies in collisions.values():
+                for e in enemies:
+                    if e.style == "small":
+                        e.active = False
+                    else:
+                        e.hit = True
+                        e.energy -= 1
+                        if e.energy <= 0:
+                            e.active = False
+                    if not e.active:
+                        if e.style == MidEnemy.style:
+                            self.game_music.enemy2_down_sound.play()
+                        if e.style == BigEnemy.style:
+                            self.game_music.enemy3_down_sound.play()
+                        if e.style == SmallEnemy.style:
+                            self.game_music.enemy1_down_sound.play()
+
+        for e in self.enemy_group:
+            if e.destroyed:
+                e.reset()
+                self.hud.increase_score(e)
+                if self.hud.score >= self.hud.levelup_score:
+                    self.hud.level_up()
+                    self.game_music.upgrade_sound.play()
+                
+    def _hero_plane_fire(self):
+        """英雄飞机发射子弹"""
+        if not (self.frame_counter % 12):  # 控制频率
+            self.game_music.bullet_sound.play()
+            if self.is_enhanced_bullet:
+                self.hero_bullet_group.add(EnhancedBullet((self.hero_plane.rect.left, self.hero_plane.rect.top)))
+                self.hero_bullet_group.add(EnhancedBullet((self.hero_plane.rect.right, self.hero_plane.rect.top)))
+            else:
+                self.hero_bullet_group.add(Bullet(self.hero_plane.rect.midtop))
+
+    def _hero_plane_fire_bomb(self):
+        """ 英雄飞机使用炸弹 """
+        if self.hud.bomb_num:
+            self.hud.bomb_num -= 1
+            self.game_music.bomb_sound.play()
+            for each in self.enemy_group:
+                if each.rect.bottom > 0:
+                    each.active = False
+                    self.hud.increase_score(each) 
+
+    def _render(self):
+        """渲染游戏界面"""
+        self.map.draw()
+        if not self.is_game_over :
+            self.hero_plane.draw(self.frame_counter)  # 绘制英雄飞机
+           
+            for enemy in self.enemy_group:   # 绘制敌方飞机
+                enemy.draw(self.frame_counter)
+            # 绘制supply道具
+            if self.bomb_supply.active: 
+                self.screen.blit(self.bomb_supply.image, self.bomb_supply.rect)
+            elif self.bullet_supply.active:
+                self.screen.blit(self.bullet_supply.image, self.bullet_supply.rect)
+            # 绘制子弹
+            self.hero_bullet_group.draw(self.screen)
+            # 绘制剩余生命数量和炸弹数和得分
+            self.hud.show_lives()
+            self.hud.show_bomb_num()
+            self.hud.show_score(pos=(10, 5))
+            self.hud.show_level(pos=(10, 35))
+            # 绘制暂停按钮
+            self.hud.pause_btn.draw(self.screen)
+        else:
+            # 绘制结束画面
+            self.hud.show_score(pos=(150, 300))
+            self.hud.show_best_score(pos=(150, 350))
+            self.hud.again_button.draw(self.screen)
+            self.hud.quit_button.draw(self.screen)
+        pygame.display.update()
+
+
+if __name__ == "__main__":
+
+    game = Game()
+    game.main()
